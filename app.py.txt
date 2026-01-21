@@ -1,0 +1,330 @@
+
+import json
+import os
+from pathlib import Path
+from datetime import datetime
+
+import pandas as pd
+import streamlit as st
+
+# ---------------------------
+# 基本設定
+# ---------------------------
+st.set_page_config(page_title="Grype 脆弱性ビューア", layout="wide")
+
+DATA_DIR = Path("data")
+OUTPUT_DIR = DATA_DIR / "outputs"
+SAMPLES_DIR = DATA_DIR / "grype_samples"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+
+# 対応方針・状況の選択肢（必要に応じて調整）
+RESPONSE_CHOICES = ["", "パッチ適用", "バージョンアップ", "設定変更", "無効化", "レジストリ変更", "例外（容認）", "その他"]
+STATUS_CHOICES = ["", "未対応", "対応中", "完了", "保留"]
+
+# ---------------------------
+# ヘッダ
+# ---------------------------
+st.title("Grype 脆弱性ビューア & リスク対応メモ（最小構成）")
+st.caption("GrypeのJSONを読み込み、脆弱性ごとの対応方針/状況をCSVで管理します。")
+
+# ---------------------------
+# サイドバー：入力元
+# ---------------------------
+st.sidebar.header("入力ファイル")
+upload = st.sidebar.file_uploader("Grype JSON をアップロード", type=["json"])
+
+# ローカル参照（任意）
+local_files = sorted([p for p in SAMPLES_DIR.glob("*.json")])
+local_choice = None
+if local_files:
+    local_choice = st.sidebar.selectbox("サンプル/ローカルJSONを選択", ["--選択してください--"] + [p.name for p in local_files])
+
+# ---------------------------
+# JSONのロード
+# ---------------------------
+
+def load_grype_json(fp):
+    """
+    GrypeのJSONをDataFrame化。
+    - 標準JSON（top-level: matches 配列）
+    - CycloneDX風（top-level: vulnerabilities 配列）を両対応
+    返す列は少なくとも以下を保証:
+      id, severity, cvss, package, package_version, file_path,
+      description, references, epss, fix_state, fixed_versions, suggested_fix
+    """
+    import json
+    import pandas as pd
+    from pathlib import Path
+
+    # JSONロード
+    try:
+        data = json.load(fp) if hasattr(fp, "read") else json.loads(Path(fp).read_text(encoding="utf-8"))
+    except Exception as e:
+        st.error(f"JSONの読み込みでエラー: {e}")
+        return pd.DataFrame()
+
+    records = []
+
+    if isinstance(data, dict) and "matches" in data:
+        # === Grype 標準JSON ===
+        for m in data.get("matches", []):
+            v = m.get("vulnerability", {}) or {}
+            a = m.get("artifact", {}) or {}
+
+            vid = v.get("id")
+            severity = (v.get("severity") or "Unknown").title()
+            description = v.get("description", "")
+
+            # CVSS（最大スコアを代表値に）
+            cvss = None
+            for metric in v.get("cvss") or []:
+                s = (metric.get("metrics") or {}).get("baseScore")
+                if isinstance(s, (int, float)):
+                    cvss = max(cvss or 0, s)
+
+            # 参照URL
+            urls = v.get("urls") or []
+            refs_str = "\n".join(urls) if isinstance(urls, list) else str(urls)
+
+            # EPSS（複数あれば最大）
+            epss = None
+            for e in v.get("epss") or []:
+                try:
+                    val = float(e.get("epss"))
+                    epss = max(epss or 0.0, val)
+                except Exception:
+                    pass
+
+            # 影響パッケージ（artifact）
+            pkg_name = a.get("name", "")
+            pkg_ver = a.get("version", "")
+            file_path = ""
+            locs = a.get("locations") or []
+            if locs and isinstance(locs, list):
+                file_path = locs[0].get("path", "") or ""
+
+            # 修正情報（fix）
+            fix = v.get("fix") or {}
+            fix_state = fix.get("state", "")
+            fixed_versions = fix.get("versions") or []
+            fixed_versions_str = ", ".join(fixed_versions)
+
+            # matchDetails に suggestedVersion が入ることがある
+            suggested_fix = ""
+            for md in m.get("matchDetails") or []:
+                suggested_fix = md.get("fix", {}).get("suggestedVersion") or suggested_fix
+
+            records.append({
+                "id": vid,
+                "severity": severity,
+                "cvss": cvss,
+                "package": pkg_name,
+                "package_version": pkg_ver,
+                "file_path": file_path,
+                "description": description,
+                "references": refs_str,
+                "epss": epss,
+                "fix_state": fix_state,
+                "fixed_versions": fixed_versions_str,
+                "suggested_fix": suggested_fix,
+            })
+
+    elif isinstance(data, dict) and "vulnerabilities" in data:
+        # === CycloneDX 風 ===
+        for v in data.get("vulnerabilities", []):
+            vid = v.get("id")
+            severity = (v.get("severity") or "Unknown").title()
+            description = v.get("description", "")
+
+            # CVSS
+            cvss = None
+            for metric in v.get("cvss") or []:
+                s = (metric.get("metrics") or {}).get("baseScore")
+                if isinstance(s, (int, float)):
+                    cvss = max(cvss or 0, s)
+
+            urls = v.get("urls") or []
+            refs_str = "\n".join(urls) if isinstance(urls, list) else str(urls)
+
+            # CycloneDXはパッケージ位置の持ち方が異なるので最低限の列を埋める
+            records.append({
+                "id": vid,
+                "severity": severity,
+                "cvss": cvss,
+                "package": "",
+                "package_version": "",
+                "file_path": "",
+                "description": description,
+                "references": refs_str,
+                "epss": None,
+                "fix_state": "",
+                "fixed_versions": "",
+                "suggested_fix": "",
+            })
+
+    df = pd.DataFrame.from_records(records)
+
+    # 列の存在保証
+    for c in ["id","severity","cvss","package","package_version","file_path",
+              "description","references","epss","fix_state","fixed_versions","suggested_fix"]:
+        if c not in df.columns:
+            df[c] = ""
+
+    # 同一CVEが複数パッケージ・複数パスに出ることがあるので、キーは id+package+file_path が安全
+    df = df.drop_duplicates(subset=["id", "package", "file_path"]).reset_index(drop=True)
+    return df
+
+
+# ---------------------------
+# 保存/読み込み（CSV）
+# ---------------------------
+def response_csv_path(source_tag: str) -> Path:
+    return OUTPUT_DIR / f"responses_{source_tag}.csv"
+
+def load_existing_responses(source_tag: str) -> pd.DataFrame:
+    p = response_csv_path(source_tag)
+    if p.exists():
+        try:
+            return pd.read_csv(p, encoding="utf-8")
+        except Exception:
+            return pd.read_csv(p, encoding="cp932")
+    return pd.DataFrame(columns=["id", "package", "response", "status", "memo"])
+
+def merge_with_responses(vuln_df: pd.DataFrame, resp_df: pd.DataFrame) -> pd.DataFrame:
+    # id + package をキーに左結合
+    merged = vuln_df.merge(resp_df, how="left", on=["id", "package"])
+    # 空列を用意
+    for c in ["response", "status", "memo"]:
+        if c not in merged.columns:
+            merged[c] = ""
+    return merged
+
+def save_responses(df_editable: pd.DataFrame, source_tag: str):
+    cols = ["id", "package", "response", "status", "memo"]
+    out = df_editable[cols].copy()
+    out = out.dropna(subset=["id"]).drop_duplicates(subset=["id", "package"])
+    out.to_csv(response_csv_path(source_tag), index=False, encoding="utf-8")
+
+# ---------------------------
+# 入力選択ロジック
+# ---------------------------
+source_name = None
+if upload is not None:
+    source_name = Path(upload.name).stem
+    vuln_df = load_grype_json(upload)
+elif local_choice and local_choice != "--選択してください--":
+    p = SAMPLES_DIR / local_choice
+    source_name = p.stem
+    vuln_df = load_grype_json(p)
+else:
+    st.info("左のサイドバーからJSONをアップロードするか、ローカルのJSONを選択してください。")
+    st.stop()
+
+if vuln_df.empty:
+    st.warning("脆弱性データが見つかりませんでした。JSONフォーマットをご確認ください。")
+    st.stop()
+
+# ---------------------------
+# 既存メモをマージ
+# ---------------------------
+existing = load_existing_responses(source_name)
+df = merge_with_responses(vuln_df, existing)
+
+# ---------------------------
+# フィルター
+# ---------------------------
+with st.expander("フィルター", expanded=True):
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        severities = ["", "Critical", "High", "Medium", "Low", "Negligible", "Unknown"]
+        sev = st.selectbox("重大度", severities, index=0)
+    with col2:
+        cve_query = st.text_input("ID（CVE/GHSA等）部分一致", value="")
+    with col3:
+        pkg_query = st.text_input("パッケージ名 部分一致", value="")
+
+    f = df.copy()
+    if sev:
+        f = f[f["severity"].str.lower() == sev.lower()]
+    if cve_query:
+        f = f[f["id"].str.contains(cve_query, case=False, na=False)]
+    if pkg_query:
+        f = f[f["package"].str.contains(pkg_query, case=False, na=False)]
+
+    st.caption(f"表示件数: {len(f)} / 総件数: {len(df)}")
+
+# ---------------------------
+# 表示＆編集
+# ---------------------------
+st.subheader("脆弱性一覧")
+st.write("右側の列で対応方針・状況・メモを編集できます。")
+
+# 軽量表示用の列並び
+display_cols = [
+    "id", "severity", "cvss", "epss",
+    "package", "package_version", "file_path",
+    "suggested_fix", "fix_state", "fixed_versions",
+    "response", "status", "memo",
+    "description", "references"
+]
+
+# column_config に追加（抜粋）
+column_config={
+    "epss": st.column_config.NumberColumn("EPSS", step=0.001, width="small"),
+    "package_version": st.column_config.TextColumn("パッケージ版", width="small"),
+    "file_path": st.column_config.TextColumn("ファイルパス", width="large"),
+    "suggested_fix": st.column_config.TextColumn("推奨Fix", width="small"),
+    "fix_state": st.column_config.TextColumn("Fix状態", width="small"),
+    "fixed_versions": st.column_config.TextColumn("修正済みVersion", width="medium"),
+    # 既存の response/status/memo/description/references 等はそのまま
+}
+
+for c in display_cols:
+    if c not in f.columns:
+        f[c] = ""
+
+# 編集UI（data_editor）
+edited = st.data_editor(
+    f[display_cols],
+    hide_index=True,
+    use_container_width=True,
+    column_config={
+        "response": st.column_config.SelectboxColumn("対応方針", options=RESPONSE_CHOICES, width="small"),
+        "status": st.column_config.SelectboxColumn("状況", options=STATUS_CHOICES, width="small"),
+        "memo": st.column_config.TextColumn("メモ", width="medium"),
+        "description": st.column_config.TextColumn("説明", width="large"),
+        "references": st.column_config.TextColumn("参照URL", width="large"),
+        "cvss": st.column_config.NumberColumn("CVSS", step=0.1, width="small"),
+        "severity": st.column_config.TextColumn("重大度", width="small"),
+        "package": st.column_config.TextColumn("パッケージ", width="small"),
+        "id": st.column_config.TextColumn("ID", width="small"),
+    },
+    height=500
+)
+
+# 保存
+cols = st.columns([1, 1, 6])
+with cols[0]:
+    if st.button("CSVに保存", type="primary"):
+        # 編集結果を元データに反映（id+packageでマージ）
+        df_updated = df.drop(columns=["response", "status", "memo"], errors="ignore")
+        edited_subset = edited[["id", "package", "response", "status", "memo"]].copy()
+        # id+packageで更新
+        df_final = df_updated.merge(edited_subset, how="left", on=["id", "package"])
+        save_responses(df_final, source_name)
+        st.success(f"保存しました: {response_csv_path(source_name).name}")
+
+with cols[1]:
+    if st.button("CSVをダウンロード"):
+        # ダウンロード用に最新編集状態を生成
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        file_name = f"responses_{source_name}_{ts}.csv"
+        st.download_button(
+            label="このボタンでダウンロード",
+            data=edited[["id", "package", "response", "status", "memo"]].to_csv(index=False).encode("utf-8"),
+            file_name=file_name,
+            mime="text/csv"
+        )
+
+st.caption("※ 保存したCSVは data/outputs/ に格納され、同じJSON（同じファイル名）を開いたとき自動でマージされます。")

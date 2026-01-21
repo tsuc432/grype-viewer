@@ -1,0 +1,93 @@
+
+■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■
+【プロジェクト名】Grype JSON ビューア & リスク対応メモ（Streamlit最小構成）
+
+【現在の状況】
+- 目的：Grypeのスキャン結果(JSON)を人が見やすく可視化し、脆弱性ごとに「対応方針・状況・メモ」を編集してCSV管理する。
+- 実装：Streamlit + pandas（オフライン運用）。動作確認済み。
+- 対象JSONの形式：Grype標準JSON（top-level: "matches"）。将来バリアントでCycloneDX（top-level: "vulnerabilities"）も来る可能性あり。
+- 主要列：id, severity, cvss, epss, package, package_version, file_path, description, references, fix_state, fixed_versions, suggested_fix +（編集列）response, status, memo
+- 一意キーの想定：id + package + file_path（同一CVEが複数パス/DLLに現れる想定のため）。
+
+【環境・制約】
+- 完全イントラ（インターネットなし）。pipは事前ダウンロードしたwheelでオフライン導入済み。
+- Python 3.12（仮想環境）。Streamlit 1.53.0 / pandas 2.3.3 で動作。
+- OS: Windows。起動はPowerShell。
+- ネットワーク制限あり：RDPは可。HTTPポート(8501)での外部アクセスは現状不可。RDP内ブラウザで利用。
+
+【フォルダ構成（例）】
+grype-viewer/
+├─ app.py                 # Streamlitアプリ本体
+├─ data/
+│  ├─ grype_samples/      # JSON置き場（任意）
+│  └─ outputs/            # CSV保存先（自動作成）
+└─ .venv/                 # Python 3.12 仮想環境
+
+【起動コマンド（RDP内ブラウザで使用）】
+# 仮想環境アクティベート
+. C:\grype-viewer\.venv\Scripts\Activate.ps1
+# 起動（RDP内で http://localhost:8501 を開く）
+streamlit run app.py --server.headless true
+
+【実装済みのポイント】
+- JSONローダー（load_grype_json）は以下の両方に対応：
+  - Grype標準JSON: top-level "matches" → vulnerability/artifact/matchDetails から必要項目を抽出
+  - CycloneDX風: top-level "vulnerabilities" → 最低限の項目を抽出
+- CVSSは配列内の最大baseScoreを代表値に採用。EPSSも最大値を代表値に。
+- fix_state / fixed_versions / matchDetails.fix.suggestedVersion を列として保持。
+- 表示は Streamlit の data_editor で編集可能。保存ボタンで data/outputs/responses_{source_tag}.csv へ書き出し。
+- 識別キーは現状 id + package（必要に応じて file_path を加えて3列キー化予定）。
+
+【未了/追加でやりたいこと（このチャットでお願いします）】
+1) JSON、CSVの格納場所をファイルサーバー（\\128.1.115.41\temp\SEQ）に変更する
+　・JSON：\\128.1.115.41\temp\SEQ\JSON
+　・CSV：\\128.1.115.41\temp\SEQ\CSV
+　入力ファイルはここに格納する。
+　起動時もしくは更新ボタン押下時に入力ファイルを全部開く。
+　既存の入力ファイルアップロード、選択機能は削除する。
+　　・Grype JSON をアップロード
+　　・サンプル/ローカルJSONを選択
+
+2) 表示項目に下記を追加
+　・サーバー名（JSONファイル名から取得「grype_サーバー名_YYYYMMDD_HHMM.json」）
+　・パス
+
+3) 保存キーを id+package+file_path に正式拡張（CSVの読み書き・マージ関数のキー更新）
+4) 優先度列を追加（例：severity×CVSS×EPSS でスコア化し降順ソート）
+5) 便利フィルタの追加（「未対応のみ」「完了のみ」「Critical/Highのみ」「EPSS≥しきい値」）
+6) Excel出力（to_excel, engine='openpyxl'）と簡易書式
+7) UI微調整（列幅、説明/URLの折りたたみ、検索バーのUX改善）
+8) JSONスキーマ差異への堅牢化（キー欠落時のGraceful Fallback強化）
+
+【手元JSONの例】
+- ファイル名：grype_EC2AMAZ-8BUDUVA_20251224_1728.json
+- 形式：top-level "matches"（vulnerability/ artifact / matchDetailsあり）
+- 行数感：matches ~400、ユニーク脆弱性 ~230、重大度分布（例：Critical/High/Medium/Low）
+
+【お願い】
+- まず (1) JSON、CSVの格納場所変更 と (2) 表示項目追加 からお願いします。
+- 変更後の差分コード（app.py の該当関数）を提示し、テスト手順とロールバック方法も併記してください。
+- 以降、(3)〜(8) を順に提案→実装の形で進めましょう。
+■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■
+▼コマンド等
+起動：
+cd C:\grype-viewer
+. C:\grype-viewer\.venv\Scripts\Activate.ps1
+streamlit run app.py --server.headless true
+
+停止：PowerShellで Ctrl + C
+
+JSON置き場
+data/grype_samples/ に入れておくとサイドバーから選択しやすい（もちろんアップロードでもOK）。
+
+CSVの保管先
+data/outputs/。同じJSON名を開くと、保存済みCSV（responses_*.csv）が自動マージされる運用。
+
+ネットワーク
+現状は RDP内のブラウザで http://localhost:8501 を使う。
+ネットワーク開放が可能になったら --server.address 0.0.0.0 --server.port 8501 とFW解放で横展開可。
+■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■
+▼課題
+
+NW制限解除で自端末からアクセス可能になる。
+
